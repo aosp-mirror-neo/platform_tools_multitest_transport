@@ -891,3 +891,43 @@ tests:
   module_config_pattern: 'android-cts/testcases/.*\.config'
   module_execution_args: '-m ${MODULE_NAME}'
   use_dynamic_download_mcts: true
+
+- id : android.cts.17_2
+  name: CTS 17.2 (ARM)
+  description: Compatibility Test Suite 17.2 (ARM)
+  test_resource_defs:
+  - default_download_url: https://dl.google.com/dl/android/cts/android-cts-17.2_r1-linux_x86-arm.zip
+    name: android-cts.zip
+    test_resource_type: TEST_PACKAGE
+    decompress: true
+    mount_zip: true
+  command: cts --enable-token-sharding --max-testcase-run-count 2 --retry-strategy RETRY_ANY_FAILURE --enable-default-logs false
+  env_vars:
+  - name: JAVA_HOME
+    value: ${TF_WORK_DIR}/android-cts/jdk
+  - name: TF_PATH
+    value: ${TF_WORK_DIR}/android-cts/tools:${TF_WORK_DIR}/android-cts/testcases
+  - name: LD_LIBRARY_PATH
+    value: ${TF_WORK_DIR}/android-cts/lib:${TF_WORK_DIR}/android-cts/lib64
+  setup_scripts:
+  output_file_patterns:
+  - android-cts/results/.+\.html
+  - android-cts/results/[^/]+/compatibility_result\..*
+  - android-cts/results/[^/]+/logo.png
+  - android-cts/results/[^/]+/test_result.xml
+  - android-cts/results/[^/]+/proto/test-record\.pb.*
+  result_file: test_result.xml
+  jvm_options:
+  - '-Xmx24g'
+  java_properties:
+  - name: CTS_ROOT
+    value: ${TF_WORK_DIR}
+  context_file_dir: android-cts/results/
+  context_file_pattern: '[\d_\.]+\.zip'
+  retry_command_line: retry --retry 0
+  runner_sharding_args: --shard-count ${TF_SHARD_COUNT}
+  default_test_run_parameters:
+  - max_retry_on_test_failures: 3
+  module_config_pattern: 'android-cts/testcases/.*\.config'
+  module_execution_args: '-m ${MODULE_NAME}'
+  use_dynamic_download_mcts: true
