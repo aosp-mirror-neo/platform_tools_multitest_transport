@@ -104,7 +104,8 @@ corresponding boolean flags (`IS_STANDALONE_MODE`, `IS_CONTROLLER_ONLY_MODE`,
 -   **Service Lifecycle Management (`wait_for_services`):** Waits for the
     controller process, worker process, or both (in Standalone mode) to finish,
     and propagates the exit code. On `SIGTERM`/`SIGINT`, it also waits for the
-    Datastore Emulator to finish persisting `datastore.db` before exiting.
+    Datastore Emulator to finish persisting `datastore.db`, and for MariaDB to
+    finish its shutdown, before exiting.
 
 ---
 
