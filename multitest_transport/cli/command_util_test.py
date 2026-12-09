@@ -361,6 +361,39 @@ class LocalCommandContextTest(absltest.TestCase):
             ['ls', '-al'], stderr=mock.ANY, stdout=mock.ANY,
             universal_newlines=True)])
 
+  def testRun_timedOut_notRaiseOnFailure(self):
+    """A command that runs out of time is killed and collected."""
+    self.mock_subprocess_pkg.TimeoutExpired = subprocess.TimeoutExpired
+    self.mock_process.communicate.side_effect = [
+        subprocess.TimeoutExpired(['sleep', '100'], 60), ('', '')]
+
+    res = self.context.Run(
+        ['sleep', '100'], raise_on_failure=False, timeout=60)
+
+    self.mock_process.assert_has_calls([
+        mock.call.communicate(timeout=60),
+        mock.call.kill(),
+        mock.call.communicate(),
+    ])
+    self.assertIsNone(res.return_code)
+    self.assertIsNone(res.stdout)
+    self.assertIn('timed out after 60 seconds', res.stderr)
+
+  def testRun_timedOut_raiseOnFailure(self):
+    """A command that runs out of time is killed and collected, then raised."""
+    self.mock_subprocess_pkg.TimeoutExpired = subprocess.TimeoutExpired
+    self.mock_process.communicate.side_effect = [
+        subprocess.TimeoutExpired(['sleep', '100'], 60), ('', '')]
+
+    with self.assertRaises(command_util.CommandTimeoutError):
+      self.context.Run(['sleep', '100'], timeout=60)
+
+    self.mock_process.assert_has_calls([
+        mock.call.communicate(timeout=60),
+        mock.call.kill(),
+        mock.call.communicate(),
+    ])
+
   def testRun_notRaiseOnFailure(self):
     self.mock_process.returncode = 1
     res = self.context.Run(['ls', '-al'], raise_on_failure=False)
@@ -501,6 +534,27 @@ class DockerHelperTest(absltest.TestCase):
         mock.call.Run(['kill', '-s', 'SIG', 'c1', 'c2'],
                       timeout=command_util._DOCKER_KILL_CMD_TIMEOUT_SEC)
     ])
+
+  def testExec(self):
+    """Test DockerHelper.Exec."""
+    self._docker_context.Run.return_value = common.CommandResult(
+        0, 'hello\n', '')
+    res = self._docker_helper.Exec('c1', ['echo', 'hello'])
+    self._docker_context.assert_has_calls([
+        mock.call.Run(['exec', 'c1', 'echo', 'hello'], raise_on_failure=False)
+    ])
+    self.assertEqual(common.CommandResult(0, 'hello\n', ''), res)
+
+  def testExec_withTimeout(self):
+    """Test DockerHelper.Exec with a time limit that runs out."""
+    self._docker_context.Run.return_value = common.CommandResult(
+        None, None, 'timed out')
+    res = self._docker_helper.Exec('c1', ['echo', 'hello'], timeout=60)
+    self._docker_context.assert_has_calls([
+        mock.call.Run(['exec', 'c1', 'echo', 'hello'], raise_on_failure=False,
+                      timeout=60)
+    ])
+    self.assertEqual(common.CommandResult(None, None, 'timed out'), res)
 
   def testWait(self):
     """Test DockerHelper.Wait."""

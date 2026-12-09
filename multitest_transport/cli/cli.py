@@ -101,6 +101,26 @@ _REMOTE_VIRTUAL_DEVICES_FORMAT_MSG = '<user>@<IP address>/<number of devices>'
 _TF_QUIT = 'TSTP'
 # Tradefed accept TERM signal as 'kill', which will kill all tests.
 _TF_KILL = 'TERM'
+# The environment variable that an ATS 2.0 (OmniLab based) container has. Such
+# a container runs the lab server instead of a Tradefed console.
+_OMNILAB_ENV_NAME = 'IS_OMNILAB_BASED'
+# The signal that shuts an ATS 2.0 container down. Nothing in it handles TSTP,
+# which only suspends every process. On TERM each process runs its own
+# shutdown: the lab server, for one, tears down its DualConduit session.
+_OMNILAB_QUIT = 'TERM'
+# Shuts down the MariaDB of an ATS 2.0 controller, and returns when it is down.
+# The socket is the one that scripts/mysql.sh starts the database with. A
+# worker has no database and no socket: there the command does nothing and
+# succeeds. PATH is set here, and bash is called by its full path, so that no
+# command is found through the PATH of the container, which has a directory
+# under /tmp in front.
+_OMNILAB_MYSQL_SHUTDOWN_COMMAND = (
+    'PATH=/opt/mariadb/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:'
+    '/sbin:/bin; '
+    'sock="${MTT_STORAGE_PATH:-/data}/ats_db/mysqld.sock"; '
+    '[ ! -S "${sock}" ] || mysqladmin -S "${sock}" shutdown')
+# How long to wait for the MariaDB of an ATS 2.0 controller to shut down.
+_OMNILAB_MYSQL_SHUTDOWN_TIMEOUT_SEC = 60
 # The long wait time for MTT docker container shutdown (graceful shutdown)
 _LONG_CONTAINER_SHUTDOWN_TIMEOUT_SEC = 60 * 60
 # The short wait time for MTT docker container shutdown (force shutdown)
@@ -1134,10 +1154,13 @@ def _StopMttNode(args, host):
 
     timeout = None
     if host.config.graceful_shutdown or args.wait:
-      logger.info('Wait for all tests to finish.')
-      docker_helper.Kill([args.name], _TF_QUIT)
-      # Send shutdown signal to mariadb to gracefully shut down the database.
-      docker_helper.Exec(args.name, ['bash', '-c', 'mysqladmin shutdown'])
+      if _IsOmnilabContainer(docker_helper, args.name):
+        _QuitOmnilabContainer(docker_helper, args.name)
+      else:
+        logger.info('Wait for all tests to finish.')
+        docker_helper.Kill([args.name], _TF_QUIT)
+        # Send shutdown signal to mariadb to gracefully shut down the database.
+        docker_helper.Exec(args.name, ['bash', '-c', 'mysqladmin shutdown'])
       timeout = _LONG_CONTAINER_SHUTDOWN_TIMEOUT_SEC
     else:
       # This send "TERM" to TF inside the container.
@@ -1164,6 +1187,64 @@ def _StopMttNode(args, host):
     return
   logger.info('Remove container %s.', args.name)
   docker_helper.RemoveContainers([args.name], raise_on_failure=False)
+
+
+def _IsOmnilabContainer(docker_helper, name):
+  """Checks whether a container is an ATS 2.0 (OmniLab based) one.
+
+  The container is asked, not the host config or the flags of this command: it
+  may have been started with other flags than the ones it is stopped with. Its
+  environment is read with `docker inspect`, on the host: nothing runs in the
+  container, so a container that hangs cannot hold this up.
+
+  Args:
+    docker_helper: an instance of command_util.DockerHelper.
+    name: the name of the container.
+
+  Returns:
+    True if the container has a value for IS_OMNILAB_BASED, as init.sh checks.
+    False also if its environment cannot be read.
+  """
+  try:
+    docker_env = docker_helper.GetEnv(name)
+  except (command_util.DockerError, ValueError) as e:
+    logger.warning(
+        'Failed to read the environment of container %s; stopping it as an'
+        ' ATS 1.0 container: %s', name, e)
+    return False
+  prefix = _OMNILAB_ENV_NAME + '='
+  # A container without any environment has none (null) instead of a list.
+  for env_var in docker_env or []:
+    if env_var.startswith(prefix):
+      return bool(env_var[len(prefix):].strip())
+  return False
+
+
+def _QuitOmnilabContainer(docker_helper, name):
+  """Asks an ATS 2.0 container to shut down, and returns without waiting.
+
+  The database is shut down before the signal is sent: the container ends
+  about a second after TERM, which is too soon for a MariaDB that only begins
+  its shutdown then.
+
+  Args:
+    docker_helper: an instance of command_util.DockerHelper.
+    name: the name of the container.
+  """
+  res = docker_helper.Exec(
+      name, ['/bin/bash', '-c', _OMNILAB_MYSQL_SHUTDOWN_COMMAND],
+      timeout=_OMNILAB_MYSQL_SHUTDOWN_TIMEOUT_SEC)
+  if res.return_code != 0:
+    # The stop goes on: TERM then cuts the shutdown of the database off, and
+    # the database recovers at its next start. Refusing to stop would cost
+    # more than that.
+    logger.warning(
+        'Failed to shut down the database in container %s before stopping it'
+        ' (return code %s): %s', name, res.return_code, res.stderr)
+  logger.info(
+      'Send %s signal to the ATS 2.0 container. This does not wait for running'
+      ' tests; use --drain for that.', _OMNILAB_QUIT)
+  docker_helper.Kill([name], _OMNILAB_QUIT)
 
 
 def _DrainMttNode(name, docker_helper):

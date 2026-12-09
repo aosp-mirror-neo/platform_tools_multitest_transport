@@ -14,6 +14,7 @@
 
 """Unit tests for cli."""
 import argparse
+import json
 import os
 import shutil
 import tempfile
@@ -35,6 +36,29 @@ from multitest_transport.cli import unittest_util
 from multitest_transport.util import worker_lab_health_client
 
 _DOCKER_VERSION_STRING = 'Docker version 18.06.1-ce'
+# What `mtt stop` runs to read the environment of the container.
+_INSPECT_MTT_ENV_COMMAND = (
+    'docker', 'inspect', 'mtt', '--format', '{{json .Config.Env}}')
+# The environment of an ATS 2.0 container, as far as `mtt stop` looks at it.
+_OMNILAB_CONTAINER_ENV = ('MTT_STORAGE_PATH=/data', 'IS_OMNILAB_BASED=true')
+# What `mtt stop` runs in an ATS 2.0 container to shut its database down.
+_OMNILAB_MYSQL_SHUTDOWN_COMMAND = (
+    'docker', 'exec', 'mtt', '/bin/bash', '-c',
+    ('PATH=/opt/mariadb/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:'
+     '/sbin:/bin; '
+     'sock="${MTT_STORAGE_PATH:-/data}/ats_db/mysqld.sock"; '
+     '[ ! -S "${sock}" ] || mysqladmin -S "${sock}" shutdown'),
+)
+# The calls of `mtt stop --wait` for an ATS 2.0 container, up to the signal.
+_OMNILAB_QUIT_CALLS = (
+    mock.call(list(_INSPECT_MTT_ENV_COMMAND), raise_on_failure=False),
+    mock.call(list(_OMNILAB_MYSQL_SHUTDOWN_COMMAND), raise_on_failure=False,
+              timeout=60),
+    mock.call(['docker', 'kill', '-s', 'TERM', 'mtt'],
+              timeout=command_util._DOCKER_KILL_CMD_TIMEOUT_SEC),
+)
+_TSTP_CALL = mock.call(['docker', 'kill', '-s', 'TSTP', 'mtt'],
+                       timeout=command_util._DOCKER_KILL_CMD_TIMEOUT_SEC)
 _DEFAULT_CREATE_ARGS = (
     '-v', '/dev/bus/usb:/dev/bus/usb',
     '--device-cgroup-rule', 'c 189:* rwm',
@@ -54,6 +78,11 @@ class CliTest(parameterized.TestCase):
         return_value=self.mock_context)
     self.mock_create_context = self.context_patcher.start()
     self.enable_ipv6 = False
+    # The environment of the container `mtt`, or None for the one that
+    # _MockRun gives every image and container, which is not an ATS 2.0 one.
+    # And what the shutdown of the database of the container returns.
+    self.mtt_container_env = None
+    self.mysql_shutdown_return_code = 0
     self.unfiltered_runs = []
 
     def _FilteredRun(*args, **kwargs):
@@ -187,6 +216,9 @@ class CliTest(parameterized.TestCase):
     res = mock.MagicMock(return_code=0)
     if command == ['docker', '-v']:
       res.stdout = _DOCKER_VERSION_STRING
+    if tuple(command) == _OMNILAB_MYSQL_SHUTDOWN_COMMAND:
+      res.return_code = self.mysql_shutdown_return_code
+      res.stderr = '' if res.return_code == 0 else 'the database is stuck'
     if (command[:2] == ['docker', 'inspect'] and
         command[3:] == ['--format', '{{json .Config.Env}}']):
       image_name = command[2]
@@ -196,6 +228,9 @@ class CliTest(parameterized.TestCase):
       if tag == 'prod':
         tag = 'prod_1.52.003'
       res.stdout = '["MTT_SUPPORT_BRIDGE_NETWORK=true", "MTT_VERSION=%s"]' % tag
+    if (self.mtt_container_env is not None and
+        tuple(command) == _INSPECT_MTT_ENV_COMMAND):
+      res.stdout = json.dumps(self.mtt_container_env)
     if command[:4] == ['docker', 'network', 'inspect', 'bridge']:
       res.stdout = ('{"EnableIPv6":%s,"IPAM":{"Config":['
                     '{"Subnet":"2001:db8::/56"},'
@@ -2522,6 +2557,181 @@ class CliTest(parameterized.TestCase):
         mock.call(['docker', 'container', 'rm', 'mtt'], raise_on_failure=False),
     ])
     is_running.assert_called_once_with('mtt')
+
+  @mock.patch.object(cli, '_IsDaemonActive', autospec=True, return_value=False)
+  @mock.patch.object(
+      command_util.DockerHelper, 'IsContainerRunning', autospec=True,
+      return_value=True)
+  def testStop_omnilabWait_shutsDatabaseDownThenSendsTerm(
+      self, unused_is_running, unused_daemon_active):
+    """An ATS 2.0 container gets TERM, after its database is shut down.
+
+    Nothing in such a container handles TSTP, which suspends every process.
+    The container was then killed at the timeout, so no process shut down: the
+    lab server, for one, never tore down its DualConduit session.
+    """
+    self.mtt_container_env = _OMNILAB_CONTAINER_ENV
+    args = self.arg_parser.parse_args(['stop', '--wait'])
+
+    cli.Stop(args, self._CreateHost())
+
+    self.mock_context.Run.assert_has_calls([
+        *_OMNILAB_QUIT_CALLS,
+        mock.call(['docker', 'container', 'wait', 'mtt'],
+                  timeout=cli._LONG_CONTAINER_SHUTDOWN_TIMEOUT_SEC),
+        mock.call(['docker', 'inspect', 'mtt'], raise_on_failure=False),
+        mock.call(['docker', 'container', 'rm', 'mtt'], raise_on_failure=False),
+    ])
+    self.assertNotIn(_TSTP_CALL, self.mock_context.Run.mock_calls)
+
+  @mock.patch.object(cli, '_IsDaemonActive', autospec=True, return_value=False)
+  @mock.patch.object(
+      command_util.DockerHelper, 'IsContainerRunning', autospec=True,
+      return_value=True)
+  def testStop_omnilabGracefulShutdownConfig_sendsTerm(
+      self, unused_is_running, unused_daemon_active):
+    """graceful_shutdown in the host config takes the same path as --wait."""
+    self.mtt_container_env = _OMNILAB_CONTAINER_ENV
+    args = self.arg_parser.parse_args(['stop', '--no-wait'])
+
+    cli.Stop(args, self._CreateHost(graceful_shutdown=True))
+
+    self.mock_context.Run.assert_has_calls(list(_OMNILAB_QUIT_CALLS))
+    self.assertNotIn(_TSTP_CALL, self.mock_context.Run.mock_calls)
+
+  @parameterized.named_parameters(
+      ('_fails', 1),
+      ('_runs_out_of_time', None),
+  )
+  @mock.patch.object(cli, '_IsDaemonActive', autospec=True, return_value=False)
+  @mock.patch.object(
+      command_util.DockerHelper, 'IsContainerRunning', autospec=True,
+      return_value=True)
+  def testStop_omnilabWait_databaseShutdown(
+      self, return_code, unused_is_running, unused_daemon_active):
+    """A database that does not shut down does not keep the stop from going on.
+
+    The container still gets TERM and is removed, and the failure is logged as
+    a warning.
+    """
+    self.mtt_container_env = _OMNILAB_CONTAINER_ENV
+    self.mysql_shutdown_return_code = return_code
+    args = self.arg_parser.parse_args(['stop', '--wait'])
+
+    with self.assertLogs(cli.logger, level='WARNING') as logs:
+      cli.Stop(args, self._CreateHost())
+
+    self.mock_context.Run.assert_has_calls([
+        *_OMNILAB_QUIT_CALLS,
+        mock.call(['docker', 'container', 'wait', 'mtt'],
+                  timeout=cli._LONG_CONTAINER_SHUTDOWN_TIMEOUT_SEC),
+        mock.call(['docker', 'inspect', 'mtt'], raise_on_failure=False),
+        mock.call(['docker', 'container', 'rm', 'mtt'], raise_on_failure=False),
+    ])
+    self.assertTrue(
+        any('Failed to shut down the database' in line for line in logs.output),
+        'no warning about the database in %s' % logs.output)
+
+  @mock.patch.object(cli, '_IsDaemonActive', autospec=True, return_value=False)
+  @mock.patch.object(
+      command_util.DockerHelper, 'IsContainerRunning', autospec=True,
+      return_value=True)
+  @mock.patch.object(cli, '_DetectAndKillDeadContainer', autospec=True)
+  def testStop_omnilabWait_inSudoMode(
+      self, detect_and_kill, unused_is_running, unused_daemon_active):
+    """As root the same commands run; only the wait for the exit differs."""
+    self.mock_geteuid.return_value = 0
+    self.mtt_container_env = _OMNILAB_CONTAINER_ENV
+    args = self.arg_parser.parse_args(['stop', '--wait'])
+
+    cli.Stop(args, self._CreateHost())
+
+    self.mock_context.Run.assert_has_calls([
+        *_OMNILAB_QUIT_CALLS,
+        mock.call(['docker', 'inspect', 'mtt'], raise_on_failure=False),
+        mock.call(['docker', 'container', 'rm', 'mtt'], raise_on_failure=False),
+    ])
+    self.assertNotIn(_TSTP_CALL, self.mock_context.Run.mock_calls)
+    detect_and_kill.assert_called_once_with(
+        mock.ANY, mock.ANY, 'mtt', cli._LONG_CONTAINER_SHUTDOWN_TIMEOUT_SEC)
+
+  @mock.patch.object(cli, '_IsDaemonActive', autospec=True, return_value=False)
+  @mock.patch.object(
+      command_util.DockerHelper, 'IsContainerRunning', autospec=True,
+      return_value=True)
+  def testStop_omnilabNoWait_isUnchanged(
+      self, unused_is_running, unused_daemon_active):
+    """--no-wait sends TERM only, as before: no database step."""
+    self.mtt_container_env = _OMNILAB_CONTAINER_ENV
+    args = self.arg_parser.parse_args(['stop', '--no-wait'])
+
+    cli.Stop(args, self._CreateHost())
+
+    self.mock_context.Run.assert_has_calls([
+        mock.call(['docker', 'kill', '-s', 'TERM', 'mtt'],
+                  timeout=command_util._DOCKER_KILL_CMD_TIMEOUT_SEC),
+        mock.call(['docker', 'container', 'wait', 'mtt'],
+                  timeout=cli._SHORT_CONTAINER_SHUTDOWN_TIMEOUT_SEC),
+    ])
+    self.assertNotIn(_OMNILAB_QUIT_CALLS[0], self.mock_context.Run.mock_calls)
+    self.assertNotIn(_OMNILAB_QUIT_CALLS[1], self.mock_context.Run.mock_calls)
+
+  @mock.patch.object(cli, '_IsDaemonActive', autospec=True, return_value=False)
+  @mock.patch.object(
+      command_util.DockerHelper, 'IsContainerRunning', autospec=True,
+      return_value=True)
+  def testStop_ats1Wait_isUnchanged(
+      self, unused_is_running, unused_daemon_active):
+    """A container that is not ATS 2.0 still gets TSTP: Tradefed handles it."""
+    args = self.arg_parser.parse_args(['stop', '--wait'])
+
+    cli.Stop(args, self._CreateHost())
+
+    self.mock_context.Run.assert_has_calls([
+        _OMNILAB_QUIT_CALLS[0],
+        _TSTP_CALL,
+        mock.call(
+            ['docker', 'exec', 'mtt', 'bash', '-c', 'mysqladmin shutdown'],
+            raise_on_failure=False,
+        ),
+        mock.call(['docker', 'container', 'wait', 'mtt'],
+                  timeout=cli._LONG_CONTAINER_SHUTDOWN_TIMEOUT_SEC),
+    ])
+    self.assertNotIn(_OMNILAB_QUIT_CALLS[1], self.mock_context.Run.mock_calls)
+    self.assertNotIn(_OMNILAB_QUIT_CALLS[2], self.mock_context.Run.mock_calls)
+
+  @parameterized.named_parameters(
+      ('_set', ['A=b', 'IS_OMNILAB_BASED=true'], True),
+      ('_empty', ['IS_OMNILAB_BASED='], False),
+      ('_blank', ['IS_OMNILAB_BASED=  '], False),
+      ('_absent', ['A=b', 'NOT_IS_OMNILAB_BASED=true'], False),
+      ('_no_environment', None, False),
+  )
+  def testIsOmnilabContainer(self, docker_env, expected):
+    """A container is ATS 2.0 iff it has a value for IS_OMNILAB_BASED."""
+    docker_helper = mock.create_autospec(
+        command_util.DockerHelper, instance=True)
+    docker_helper.GetEnv.return_value = docker_env
+
+    self.assertEqual(expected, cli._IsOmnilabContainer(docker_helper, 'mtt'))
+
+    docker_helper.GetEnv.assert_called_once_with('mtt')
+    docker_helper.Exec.assert_not_called()
+
+  @parameterized.named_parameters(
+      ('_docker_error', command_util.DockerError('No such object: mtt')),
+      ('_invalid_json', ValueError('Expecting value')),
+  )
+  def testIsOmnilabContainer_environmentNotRead(self, error):
+    """A container whose environment cannot be read is stopped as ATS 1.0."""
+    docker_helper = mock.create_autospec(
+        command_util.DockerHelper, instance=True)
+    docker_helper.GetEnv.side_effect = error
+
+    with self.assertLogs(cli.logger, level='WARNING') as logs:
+      self.assertFalse(cli._IsOmnilabContainer(docker_helper, 'mtt'))
+
+    self.assertIn('Failed to read the environment', logs.output[0])
 
   @mock.patch.object(cli, '_IsDaemonActive')
   @mock.patch('__main__.cli.command_util.DockerHelper.IsContainerRunning')

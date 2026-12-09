@@ -601,10 +601,13 @@ class MttStopExecutor:
 
     No timeout is imposed by default. `mtt stop` already bounds its own waits
     and force-kills the container at the end of them, so a second, smaller
-    budget here could only interrupt a shutdown that was working: it sends TERM
-    to TF, then waits up to 600s for the container to exit (3600s for a
-    graceful shutdown). The wrapper previously allowed 60s, killing `mtt stop`
-    part-way through and leaving the container in an unknown state.
+    budget here could only interrupt a shutdown that was working. It asks the
+    container to shut down, then waits for it to exit for up to the shutdown
+    timeout of the host config, or 3600s if that sets none. An ATS 2.0
+    container is asked with TERM, after its database is shut down; an ATS 1.0
+    container with TSTP, on which Tradefed waits for its tests. The wrapper
+    previously allowed 60s, killing `mtt stop` part-way through and leaving
+    the container in an unknown state.
 
     Args:
       drain: Wait for in-flight test runs to finish before stopping.

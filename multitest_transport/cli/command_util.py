@@ -456,6 +456,10 @@ class CommandContext(object):
     try:
       stdout, stderr = proc.communicate(timeout=run_config.timeout)
     except subprocess.TimeoutExpired as e:
+      # Kill the command and collect it, so that it does not stay behind as a
+      # running or defunct process, as in the long-lived `mtt daemon`.
+      proc.kill()
+      proc.communicate()
       if run_config.raise_on_failure:
         raise CommandTimeoutError(
             'command %s with run config %s timed out after %s seconds' % (
@@ -826,17 +830,22 @@ class DockerHelper(object):
     # Start container
     return self._docker_context.Run(['start', container_name])
 
-  def Exec(self, container_name, args):
+  def Exec(self, container_name, args, timeout=None):
     """Executes a command in a container.
 
     Args:
       container_name: a Docker container name.
       args: command line args.
+      timeout: int, the seconds to wait for the command, or None to wait
+        without limit. A command that runs out of time is not a failure of
+        this call: the result then has a return code other than 0.
     Returns:
       common.CommandResult
     """
-    return self._docker_context.Run(
-        ['exec', container_name, *args], raise_on_failure=False)
+    kwargs = {'raise_on_failure': False}
+    if timeout is not None:
+      kwargs['timeout'] = timeout
+    return self._docker_context.Run(['exec', container_name, *args], **kwargs)
 
   def Stop(self, container_names, stop_timeout=None):
     """Stop the given containers.
