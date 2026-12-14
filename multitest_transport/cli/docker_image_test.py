@@ -204,6 +204,94 @@ class DockerImageTest(absltest.TestCase):
     self.assertEqual(status, docker_image.ContainerStatus.UNHEALTHY)
     self.assertTrue(status.is_running)
 
+  def testGetContainerStartedAt(self):
+    self.mock_context.Run.return_value = common.CommandResult(
+        0, "2026-12-10T04:00:44.685355374Z\n", ""
+    )
+
+    started_at = self.executor.GetContainerStartedAt("dialer")
+
+    self.assertEqual(started_at, "2026-12-10T04:00:44.685355374Z")
+    self.mock_context.Run.assert_called_once_with(
+        ["inspect", "--format={{.State.StartedAt}}", "dialer"],
+        raise_on_failure=False,
+        timeout=15,
+    )
+
+  def testGetContainerStartedAt_uninspectableContainerIsNone(self):
+    for result in (
+        common.CommandResult(1, "not a time\n", "No such object: dialer"),
+        common.CommandResult(0, "\n", ""),
+        common.CommandResult(None, None, "timed out after 15 seconds"),
+    ):
+      with self.subTest(result=result):
+        self.mock_context.Run.return_value = result
+
+        self.assertIsNone(self.executor.GetContainerStartedAt("dialer"))
+
+  def testHasContainerLoggedSince(self):
+    self.mock_context.Run.return_value = common.CommandResult(
+        0, "first line\nthe session is back\n", ""
+    )
+
+    logged = self.executor.HasContainerLoggedSince(
+        "mtt", "session is back", "2026-12-10T04:00:44Z"
+    )
+
+    self.assertTrue(logged)
+    # Only the end of the log is read. Without `--tail`, Docker reads the log
+    # from its start, also with `--since`.
+    self.mock_context.Run.assert_called_once_with(
+        ["logs", "--since", "2026-12-10T04:00:44Z", "--tail", "10000", "mtt"],
+        raise_on_failure=False,
+        timeout=30,
+    )
+
+  def testHasContainerLoggedSince_textOnStderr(self):
+    self.mock_context.Run.return_value = common.CommandResult(
+        0, "", "the session is back\n"
+    )
+
+    self.assertTrue(
+        self.executor.HasContainerLoggedSince("mtt", "session is back", "1000")
+    )
+
+  def testHasContainerLoggedSince_otherLinesOnly(self):
+    self.mock_context.Run.return_value = common.CommandResult(
+        0, "first line\nsecond line\n", ""
+    )
+
+    self.assertFalse(
+        self.executor.HasContainerLoggedSince("mtt", "session is back", "1000")
+    )
+
+  def testHasContainerLoggedSince_unreadableLogIsFalseWithWarning(self):
+    for result, reason in (
+        (
+            common.CommandResult(1, "the session is back\n", "No such mtt\n"),
+            "No such mtt",
+        ),
+        (
+            common.CommandResult(None, None, "timed out after 30 seconds"),
+            "timed out after 30 seconds",
+        ),
+        # An error that the command wrote to stdout is shown too.
+        (common.CommandResult(1, "error on stdout\n", ""), "error on stdout"),
+    ):
+      with self.subTest(result=result):
+        self.mock_context.Run.return_value = result
+
+        with self.assertLogs(docker_image.logger, level="WARNING") as logs:
+          logged = self.executor.HasContainerLoggedSince(
+              "mtt", "session is back", "1000"
+          )
+
+        self.assertFalse(logged)
+        # Said, so that it is not taken for a text that did not come.
+        self.assertEndsWith(
+            logs.output[0], "Cannot read the log of container 'mtt': " + reason
+        )
+
   def testListRunningComposeContainers(self):
     self.mock_context.Run.return_value = common.CommandResult(
         0, "tunnel-acceptor-1\ntunnel-esp-1\n\n", ""

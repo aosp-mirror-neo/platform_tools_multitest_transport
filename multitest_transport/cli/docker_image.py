@@ -28,6 +28,10 @@ _CONTAINER_STATUS_FORMAT = (
     "{{.State.Running}}:{{if .State.Health}}{{.State.Health.Status}}"
     "{{else}}none{{end}}"
 )
+# How many lines from the end of a log `HasContainerLoggedSince` reads. Docker
+# reads a log from its start unless it is told how many lines to take from the
+# end, and the log of a container can be 1 GB.
+_LOG_TAIL_LINES = 10000
 
 
 class Error(Exception):
@@ -270,6 +274,71 @@ class DockerImageExecutor:
     if res.return_code == 0 and res.stdout.strip():
       return res.stdout.strip()
     return None
+
+  def GetContainerStartedAt(self, container_name: str) -> Optional[str]:
+    """Returns when a container was last started.
+
+    A container that is created anew or started again has a later time, so an
+    equal value at two times means that the container was neither replaced nor
+    restarted in between.
+
+    Args:
+      container_name: Name of the container.
+
+    Returns:
+      The time as Docker prints it, which `docker logs --since` accepts, or
+      None if the container cannot be inspected.
+    """
+    res = self._docker_context.Run(
+        ["inspect", "--format={{.State.StartedAt}}", container_name],
+        raise_on_failure=False,
+        timeout=15,
+    )
+    if res.return_code == 0 and res.stdout.strip():
+      return res.stdout.strip()
+    return None
+
+  def HasContainerLoggedSince(
+      self, container_name: str, text: str, since: str
+  ) -> bool:
+    """Checks whether a container has logged a text since a point in time.
+
+    Only the last `_LOG_TAIL_LINES` lines of the log are read, so that a look
+    takes the same time whatever the size of the log. A text that more lines
+    than that have followed is not found, so a caller that waits for a text
+    has to look often.
+
+    Args:
+      container_name: Name of the container.
+      text: Text to look for; it must not span lines.
+      since: Value for `docker logs --since`, such as the start time of a
+        container. Docker compares it with the time at which it received each
+        line.
+
+    Returns:
+      True if the last lines of the log since then contain the text. False if
+      they do not, or if the log cannot be read.
+    """
+    res = self._docker_context.Run(
+        [
+            "logs",
+            "--since",
+            since,
+            "--tail",
+            str(_LOG_TAIL_LINES),
+            container_name,
+        ],
+        raise_on_failure=False,
+        timeout=30,
+    )
+    if res.return_code != 0:
+      logger.warning(
+          "Cannot read the log of container %r: %s",
+          container_name,
+          (res.stderr or res.stdout or "").strip(),
+      )
+      return False
+    return text in res.stdout or text in res.stderr
 
   def ListRunningComposeContainers(self, project_name: str) -> list[str]:
     """Returns the names of running containers of a compose project.

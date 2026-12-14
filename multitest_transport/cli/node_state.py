@@ -18,12 +18,15 @@ A node runs two groups of services: the tunnel sidecars and the MTT core
 container. The control plane observes both groups, decides the whole plan, and
 only then acts, through Data Plane abstractions (`node_config`,
 `ReleaseDirectoryManager`, `DockerImageExecutor`, `DockerComposeExecutor`,
-`MttExecutor`, `MttStopExecutor`).
+`MttExecutor`, `MttStopExecutor`). `tunnel upgrade` on a worker is the
+exception: whether the core has to be restarted is known only after the tunnel
+is up, so it observes again then.
 
 The module is organized in three kinds of code:
 
-  * Observations (`ObserveTunnel`, `ObserveCore`, `EvaluateCoreRecoverable`)
-    change nothing and are never journaled. Nothing else probes Docker.
+  * Observations (`ObserveTunnel`, `ObserveCore`, `ObserveDialerStartedAt`,
+    `ObserveSessionReestablished`, `EvaluateCoreRecoverable`) change nothing and
+    are never journaled.
   * Blocks (`@Block`) are the basic steps. A setup block touches disk or the
     registry; a service block moves exactly one group in one direction.
   * Pipelines (`@Pipeline`) are the commands. They compose blocks, and abort on
@@ -41,6 +44,7 @@ import json
 import logging
 import os
 import sys
+import time
 from typing import Any, Callable, NoReturn, Optional
 from multitest_transport.cli import compose_directory
 from multitest_transport.cli import docker_image
@@ -59,6 +63,8 @@ logger = logging.getLogger(__name__)
 CORE_CONTAINER_NAME = "mtt"
 TUNNEL_PROJECT_NAME = "tunnel"
 _CORE_CONTAINER_NAME = CORE_CONTAINER_NAME  # Short alias used throughout.
+# `container_name` of the dialer service in compose/infra/dcon.yml.
+_DIALER_CONTAINER_NAME = "dialer"
 
 # The Docker network the tunnel sidecars and the core container share. The node
 # CLI creates it, and compose declares it external (compose/infra/network.yml),
@@ -77,6 +83,19 @@ _DCON_IMAGE_ENV_BY_SERVICE: dict[str, str] = {
     "acceptor": "DCON_ACCEPTOR_IMAGE",
     "dialer": "DCON_DIALER_IMAGE",
 }
+
+# What the lab server logs each time it has got its reverse DualConduit session
+# back by itself, after the channel to its dialer was connected again. The text
+# is `ReverseProxiedServer.SESSION_REESTABLISHED_LOG_FORMAT` in deviceinfra,
+# with the server name of the lab server. A lab server that cannot ask for its
+# session again never logs it.
+_SESSION_REESTABLISHED_LOG = (
+    "DualConduit session re-established: server=lab_server,"
+)
+# How long `tunnel upgrade` waits for that line before it restarts the core,
+# and how often it looks for it.
+_SESSION_REESTABLISHED_TIMEOUT_SEC = 60
+_SESSION_REESTABLISHED_POLL_INTERVAL_SEC = 2
 
 
 class TerminalAbortError(Exception):
@@ -533,6 +552,30 @@ class NodeStateManager:
     ):
       return CoreCondition.UP_CURRENT
     return CoreCondition.UP_STALE
+
+  def ObserveDialerStartedAt(self) -> Optional[str]:
+    """Reports when the dialer container was last started.
+
+    Returns:
+      A time that is equal at two looks only if the dialer was neither replaced
+      nor restarted in between. None if the dialer container cannot be
+      inspected, for example because there is none, as on a controller.
+    """
+    return self._image_executor.GetContainerStartedAt(_DIALER_CONTAINER_NAME)
+
+  def ObserveSessionReestablished(self, since: str) -> bool:
+    """Reports whether the lab server has got its reverse session back.
+
+    Args:
+      since: Value for `docker logs --since`. Only a line that the core logged
+        since then counts.
+
+    Returns:
+      True if the core has logged `_SESSION_REESTABLISHED_LOG` since then.
+    """
+    return self._image_executor.HasContainerLoggedSince(
+        _CORE_CONTAINER_NAME, _SESSION_REESTABLISHED_LOG, since
+    )
 
   def EvaluateCoreRecoverable(self, failed_services: dict[str, str]) -> bool:
     """Judges whether rolling back could plausibly fix a core failure.
@@ -1021,9 +1064,8 @@ class NodeStateManager:
     Args:
       pull: Value for `docker compose up --pull`, or None to leave image
         selection to whatever is already on the host. Only `tunnel upgrade`
-        passes a value: on `start`, re-pulling would recreate the sidecars
-        whenever a new image was published, which by the coordination rule
-        would restart a serving core.
+        passes a value: `start` must not need the registry, and must not change
+        the version of the sidecars, for example at a reboot.
       dcon_image: One-time image reference for this role's DualConduit service
         (acceptor or dialer), or None to use the compose default. It is passed
         through the process environment only and is not recorded, so a later
@@ -1230,6 +1272,42 @@ class NodeStateManager:
     self._Require(self._StartTunnel(pull=pull, dcon_image=dcon_image))
     self._Require(self._RecordAppliedTunnelEnv())
 
+  def _AwaitSessionReestablished(self, since: str) -> bool:
+    """Waits for the lab server to get its reverse session back by itself.
+
+    Args:
+      since: When the new dialer was started, as a value for `docker logs
+        --since`. A line from before is about the session with an earlier
+        dialer.
+
+    Returns:
+      True if the lab server logged in time that it has its session back.
+    """
+    # The command is silent while it waits. Stopped now, it would leave a lab
+    # server that cannot ask again running without its session.
+    logger.info(
+        "Waiting up to %d seconds for the lab server to get its DualConduit"
+        " session back. Do not interrupt this command: if the session does not"
+        " come back, the command restarts container 'mtt'.",
+        _SESSION_REESTABLISHED_TIMEOUT_SEC,
+    )
+    deadline = time.monotonic() + _SESSION_REESTABLISHED_TIMEOUT_SEC
+    while True:
+      if self.ObserveSessionReestablished(since):
+        logger.info(
+            "The lab server has its DualConduit session back; container 'mtt'"
+            " keeps running."
+        )
+        return True
+      if time.monotonic() >= deadline:
+        logger.warning(
+            "The lab server did not get its DualConduit session back within %d"
+            " seconds; restarting container 'mtt'.",
+            _SESSION_REESTABLISHED_TIMEOUT_SEC,
+        )
+        return False
+      time.sleep(_SESSION_REESTABLISHED_POLL_INTERVAL_SEC)
+
   # ==========================================================================
   # Pipelines (the commands)
   # ==========================================================================
@@ -1291,8 +1369,9 @@ class NodeStateManager:
       )
 
     # A running core is stopped when it is not on the active release, or when
-    # the tunnel has to be started underneath it (a dialer restart requires a
-    # core restart). A core that is already DOWN has nothing to stop.
+    # the tunnel has to be started underneath it: a tunnel that is down under a
+    # running core means that something went wrong, and the core is restarted
+    # with it. A core that is already DOWN has nothing to stop.
     if core.is_up:
       self._Require(self._StopCore())
     if tunnel == TunnelCondition.DOWN:
@@ -1509,17 +1588,22 @@ class NodeStateManager:
   def UpgradeTunnel(self, image_ref: Optional[str] = None) -> bool:
     """Applies a new tunnel environment or new sidecar images.
 
-    On a worker the core is stopped first and started afterwards: the lab
-    server opens its reverse DualConduit session through the dialer once, at
-    startup, so a new dialer leaves it unreachable until the core restarts.
+    A running core is left alone, and a core that is not running, or is
+    unhealthy, is started from the active release.
 
-    On a controller a running core is left alone. Replacing the acceptor only
-    interrupts connections: the workers' dialers keep their sessions and
-    reconnect them, the acceptor re-registers them under the same xDS names,
-    and the core's xDS client resubscribes. The shared network is external, so
-    `compose up` never recreates it under the attached core. A core that is
-    not running is started, so the command ends in the same condition on both
-    roles.
+    On a worker, a dialer that the upgrade neither replaced nor restarted still
+    has the reverse DualConduit session of the lab server, and nothing more is
+    done. A new dialer does not have it. A lab server that asks for its session
+    again when its channel to the dialer is connected again gets it back by
+    itself and logs that. The command waits for that log line, and restarts
+    the core if it does not come in time: an older lab server asks only once,
+    at startup, and is unreachable through a new dialer until it restarts.
+
+    On a controller, replacing the acceptor only interrupts connections: the
+    workers' dialers keep their sessions and reconnect them, the acceptor
+    re-registers them under the same xDS names, and the core's xDS client
+    resubscribes. The shared network is external, so `compose up` never
+    recreates it under the attached core.
 
     Args:
       image_ref: One-time image reference for this role's DualConduit service,
@@ -1527,7 +1611,9 @@ class NodeStateManager:
         must end in `/acceptor` on a controller and `/dialer` on a worker.
 
     Returns:
-      True if the tunnel is healthy and the core is running the active release.
+      True if the tunnel is healthy and a core is running: the one that was
+      running, whatever release it is on, or the active release if the core was
+      started or restarted.
     """
     role_str = self._role.value if self._role else "<role>"
 
@@ -1559,17 +1645,32 @@ class NodeStateManager:
           "No active release found. Run 'mtt node %s start' first.", role_str
       )
 
-    if self._role == NodeRole.CONTROLLER:
-      core_up = self.ObserveCore().is_up
-      self._StartTunnelGroup(pull="always", dcon_image=dcon_image)
-      if not core_up:
-        # A stopped core is started; an unhealthy one is replaced. `_StopCore`
-        # does nothing when no container is running.
-        self._Require(self._StopCore())
-        self._Require(self._StartCore(_Release.ACTIVE))
-      return True
-
-    self._Require(self._StopCore())
+    core_up = self.ObserveCore().is_up
+    # Only a worker has a dialer, and only a core that keeps running needs to
+    # know whether the dialer was replaced under it.
+    dialer_started_at = None
+    if core_up and self._role == NodeRole.WORKER:
+      dialer_started_at = self.ObserveDialerStartedAt()
     self._StartTunnelGroup(pull="always", dcon_image=dcon_image)
+    if core_up:
+      if self._role == NodeRole.CONTROLLER:
+        return True
+      new_dialer_started_at = self.ObserveDialerStartedAt()
+      if new_dialer_started_at is None:
+        logger.warning(
+            "Cannot tell when the dialer was started; restarting container"
+            " 'mtt'."
+        )
+      elif new_dialer_started_at == dialer_started_at:
+        logger.info(
+            "The dialer was not replaced; container 'mtt' keeps running."
+        )
+        return True
+      elif self._AwaitSessionReestablished(new_dialer_started_at):
+        return True
+    # A stopped core is started; an unhealthy one is replaced; a lab server
+    # that did not get its session back, or whose dialer cannot be inspected,
+    # is restarted. `_StopCore` does nothing when no container is running.
+    self._Require(self._StopCore())
     self._Require(self._StartCore(_Release.ACTIVE))
     return True

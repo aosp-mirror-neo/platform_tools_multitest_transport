@@ -17,6 +17,7 @@
 import contextlib
 import fcntl
 import io
+import itertools
 import json
 import os
 from unittest import mock
@@ -74,6 +75,13 @@ class NodeStateTest(absltest.TestCase):
     self.mock_image_executor.GetContainerStatus.return_value = (
         docker_image.ContainerStatus.NOT_RUNNING
     )
+    # Each look at the dialer finds another start time, as if it had been
+    # replaced in between, and a running lab server has its DualConduit session
+    # back after a tunnel upgrade, unless a test says otherwise.
+    self.mock_image_executor.GetContainerStartedAt.side_effect = map(
+        "2026-12-10T04:00:44.{}Z".format, itertools.count()
+    )
+    self.mock_image_executor.HasContainerLoggedSince.return_value = True
     self.mock_compose_executor = mock.create_autospec(
         process_executor.DockerComposeExecutor, instance=True, spec_set=True
     )
@@ -1317,14 +1325,27 @@ class NodeStateTest(absltest.TestCase):
   # Tunnel upgrade
   # ==========================================================================
 
-  @mock.patch.object(process_executor.MttExecutor, "FromConfigFiles")
-  def testUpgradeTunnel(self, mock_from_config_files):
+  _TUNNEL_STEPS = [
+      "MaterializeAndValidateConfig",
+      "StageComposeFiles",
+      "EnsureNetwork",
+      "StartTunnel",
+      "RecordAppliedTunnelEnv",
+  ]
+
+  def _RunWorkerCore(self):
     self._CreateActiveRelease()
     self._PopulateStaticConfig()
     self.mock_image_executor.GetContainerStatus.return_value = (
         docker_image.ContainerStatus.HEALTHY
     )
-    mock_from_config_files.return_value = self._MockCore()
+
+  @mock.patch.object(node_state.time, "sleep", autospec=True)
+  @mock.patch.object(process_executor.MttExecutor, "FromConfigFiles")
+  def testUpgradeTunnel_workerLeavesCoreRunningWhenSessionIsBack(
+      self, mock_from_config_files, mock_sleep
+  ):
+    self._RunWorkerCore()
 
     success = self.state_mgr.UpgradeTunnel()
 
@@ -1332,17 +1353,215 @@ class NodeStateTest(absltest.TestCase):
     self.mock_compose_executor.StartAndAwaitHealthy.assert_called_once_with(
         pull="always", env=None
     )
+    # Only a line since the new dialer was started counts: it is the second
+    # start time that was read.
+    self.mock_image_executor.HasContainerLoggedSince.assert_called_once_with(
+        "mtt",
+        "DualConduit session re-established: server=lab_server,",
+        "2026-12-10T04:00:44.1Z",
+    )
+    mock_sleep.assert_not_called()
+    self.mock_stop_executor.Stop.assert_not_called()
+    mock_from_config_files.assert_not_called()
+    self.assertEqual(self._JournalSteps(), self._TUNNEL_STEPS)
+
+  def testUpgradeTunnel_workerSaysNotToInterruptBeforeItWaits(self):
+    self._RunWorkerCore()
+    logged_before_first_look = []
+
+    with self.assertLogs(node_state.logger, level="INFO") as logs:
+
+      def _Look(*unused_args):
+        logged_before_first_look.extend(logs.output)
+        return True
+
+      self.mock_image_executor.HasContainerLoggedSince.side_effect = _Look
+      success = self.state_mgr.UpgradeTunnel()
+
+    self.assertTrue(success)
+    # The wait prints nothing, so the operator is told before it begins.
+    self.assertIn(
+        "Do not interrupt this command", "\n".join(logged_before_first_look)
+    )
+
+  @mock.patch.object(process_executor.MttExecutor, "FromConfigFiles")
+  def testUpgradeTunnel_workerLooksForOneMinuteThenRestartsCore(
+      self, mock_from_config_files
+  ):
+    self._RunWorkerCore()
+    self.mock_image_executor.HasContainerLoggedSince.return_value = False
+    core = self._MockCore()
+    mock_from_config_files.return_value = core
+    clock = [500.0]
+
+    def _Sleep(seconds):
+      clock[0] += seconds
+
+    self.enterContext(
+        mock.patch.object(
+            node_state.time, "monotonic", side_effect=lambda: clock[0]
+        )
+    )
+    mock_sleep = self.enterContext(
+        mock.patch.object(node_state.time, "sleep", side_effect=_Sleep)
+    )
+
+    success = self.state_mgr.UpgradeTunnel()
+
+    self.assertTrue(success)
+    # A look every 2 seconds, from the start of the wait to 60 seconds later.
+    mock_sleep.assert_called_with(2)
+    self.assertEqual(mock_sleep.call_count, 30)
     self.assertEqual(
-        self._JournalSteps(),
-        [
-            "MaterializeAndValidateConfig",
-            "StopCore",
-            "StageComposeFiles",
-            "EnsureNetwork",
-            "StartTunnel",
-            "RecordAppliedTunnelEnv",
-            "StartCore",
-        ],
+        self.mock_image_executor.HasContainerLoggedSince.call_count, 31
+    )
+    self.mock_stop_executor.Stop.assert_called_once()
+    core.StartAndAwaitHealthy.assert_called_once()
+    # The core is restarted after the tunnel, not stopped before it.
+    self.assertEqual(
+        self._JournalSteps(), self._TUNNEL_STEPS + ["StopCore", "StartCore"]
+    )
+
+  @mock.patch.object(node_state.time, "sleep", autospec=True)
+  @mock.patch.object(process_executor.MttExecutor, "FromConfigFiles")
+  def testUpgradeTunnel_workerWaitsUntilSessionIsBack(
+      self, mock_from_config_files, mock_sleep
+  ):
+    self._RunWorkerCore()
+    self.mock_image_executor.HasContainerLoggedSince.side_effect = [
+        False,
+        False,
+        True,
+    ]
+
+    success = self.state_mgr.UpgradeTunnel()
+
+    self.assertTrue(success)
+    self.assertEqual(
+        self.mock_image_executor.HasContainerLoggedSince.call_count, 3
+    )
+    self.assertEqual(mock_sleep.call_count, 2)
+    self.mock_stop_executor.Stop.assert_not_called()
+    mock_from_config_files.assert_not_called()
+
+  @mock.patch.object(process_executor.MttExecutor, "FromConfigFiles")
+  def testUpgradeTunnel_workerLeavesCoreRunningWhenDialerIsNotReplaced(
+      self, mock_from_config_files
+  ):
+    self._RunWorkerCore()
+    self.mock_image_executor.GetContainerStartedAt.side_effect = None
+    self.mock_image_executor.GetContainerStartedAt.return_value = (
+        "2026-12-10T04:00:44Z"
+    )
+
+    success = self.state_mgr.UpgradeTunnel()
+
+    self.assertTrue(success)
+    self.mock_image_executor.GetContainerStartedAt.assert_has_calls(
+        [mock.call("dialer"), mock.call("dialer")]
+    )
+    # The lab server does not connect again, so there is no line to wait for.
+    self.mock_image_executor.HasContainerLoggedSince.assert_not_called()
+    self.mock_stop_executor.Stop.assert_not_called()
+    mock_from_config_files.assert_not_called()
+    self.assertEqual(self._JournalSteps(), self._TUNNEL_STEPS)
+
+  def testUpgradeTunnel_workerReadsTheDialerBeforeTheTunnelIsTouched(self):
+    self._RunWorkerCore()
+    dialer_started_at = ["2026-12-10T04:00:44Z"]
+
+    def _ReplaceDialer(**unused_kwargs):
+      dialer_started_at[0] = "2026-12-10T05:00:00Z"
+      return ExecutionResult(common.CommandResult(0, "tunnel up", ""))
+
+    self.mock_compose_executor.StartAndAwaitHealthy.side_effect = _ReplaceDialer
+    self.mock_image_executor.GetContainerStartedAt.side_effect = (
+        lambda unused_name: dialer_started_at[0]
+    )
+
+    success = self.state_mgr.UpgradeTunnel()
+
+    self.assertTrue(success)
+    # Read only after the tunnel start, the dialer would look unchanged.
+    self.mock_image_executor.HasContainerLoggedSince.assert_called_once_with(
+        "mtt", mock.ANY, "2026-12-10T05:00:00Z"
+    )
+
+  def testUpgradeTunnel_workerWaitsWhenThereWasNoDialerBefore(self):
+    self._RunWorkerCore()
+    self.mock_image_executor.GetContainerStartedAt.side_effect = [
+        None,
+        "2026-12-10T05:00:00Z",
+    ]
+
+    success = self.state_mgr.UpgradeTunnel()
+
+    self.assertTrue(success)
+    self.mock_image_executor.HasContainerLoggedSince.assert_called_once_with(
+        "mtt", mock.ANY, "2026-12-10T05:00:00Z"
+    )
+
+  @mock.patch.object(process_executor.MttExecutor, "FromConfigFiles")
+  def testUpgradeTunnel_workerRestartsCoreWhenNewDialerCannotBeInspected(
+      self, mock_from_config_files
+  ):
+    self._RunWorkerCore()
+    self.mock_image_executor.GetContainerStartedAt.side_effect = [
+        "2026-12-10T04:00:44Z",
+        None,
+    ]
+    core = self._MockCore()
+    mock_from_config_files.return_value = core
+
+    success = self.state_mgr.UpgradeTunnel()
+
+    self.assertTrue(success)
+    # Without the start time of the dialer there is no time to count from.
+    self.mock_image_executor.HasContainerLoggedSince.assert_not_called()
+    self.mock_stop_executor.Stop.assert_called_once()
+    core.StartAndAwaitHealthy.assert_called_once()
+    self.assertEqual(
+        self._JournalSteps(), self._TUNNEL_STEPS + ["StopCore", "StartCore"]
+    )
+
+  @mock.patch.object(process_executor.MttExecutor, "FromConfigFiles")
+  def testUpgradeTunnel_workerStartsStoppedCore(self, mock_from_config_files):
+    self._CreateActiveRelease()
+    self._PopulateStaticConfig()
+    mock_from_config_files.return_value = self._MockCore()
+
+    success = self.state_mgr.UpgradeTunnel()
+
+    self.assertTrue(success)
+    # A core that was not running has no session to wait for, so the dialer
+    # is not looked at.
+    self.mock_image_executor.GetContainerStartedAt.assert_not_called()
+    self.mock_image_executor.HasContainerLoggedSince.assert_not_called()
+    self.assertEqual(
+        self._JournalSteps(), self._TUNNEL_STEPS + ["StopCore", "StartCore"]
+    )
+
+  @mock.patch.object(process_executor.MttExecutor, "FromConfigFiles")
+  def testUpgradeTunnel_workerReplacesUnhealthyCoreWithoutWaiting(
+      self, mock_from_config_files
+  ):
+    self._CreateActiveRelease()
+    self._PopulateStaticConfig()
+    self.mock_image_executor.GetContainerStatus.return_value = (
+        docker_image.ContainerStatus.UNHEALTHY
+    )
+    core = self._MockCore()
+    mock_from_config_files.return_value = core
+
+    success = self.state_mgr.UpgradeTunnel()
+
+    self.assertTrue(success)
+    self.mock_image_executor.GetContainerStartedAt.assert_not_called()
+    self.mock_image_executor.HasContainerLoggedSince.assert_not_called()
+    self.mock_stop_executor.Stop.assert_called_once()
+    core.StartAndAwaitHealthy.assert_called_once()
+    self.assertEqual(
+        self._JournalSteps(), self._TUNNEL_STEPS + ["StopCore", "StartCore"]
     )
 
   def testUpgradeTunnel_noActiveReleaseFails(self):
@@ -1353,7 +1572,7 @@ class NodeStateTest(absltest.TestCase):
     self.assertFalse(success)
     self.mock_compose_executor.StartAndAwaitHealthy.assert_not_called()
 
-  def testUpgradeTunnel_tunnelFailureLeavesCoreStopped(self):
+  def testUpgradeTunnel_workerTunnelFailureLeavesCoreRunning(self):
     self._CreateActiveRelease()
     self._PopulateStaticConfig()
     self.mock_image_executor.GetContainerStatus.return_value = (
@@ -1366,7 +1585,8 @@ class NodeStateTest(absltest.TestCase):
     success = self.state_mgr.UpgradeTunnel()
 
     self.assertFalse(success)
-    self.mock_stop_executor.Stop.assert_called_once()
+    self.mock_stop_executor.Stop.assert_not_called()
+    self.mock_image_executor.HasContainerLoggedSince.assert_not_called()
     self.assertEqual(self._JournalSteps()[-1], "StartTunnel")
 
   @mock.patch.object(process_executor.MttExecutor, "FromConfigFiles")
@@ -1383,7 +1603,6 @@ class NodeStateTest(absltest.TestCase):
     self.mock_image_executor.GetContainerStatus.return_value = (
         docker_image.ContainerStatus.HEALTHY
     )
-    mock_from_config_files.return_value = self._MockCore()
     image_ref = "us-docker.pkg.dev/proj/dualconduit/dialer@sha256:abc"
 
     success = self.state_mgr.UpgradeTunnel(image_ref=image_ref)
@@ -1401,7 +1620,9 @@ class NodeStateTest(absltest.TestCase):
         self.release_mgr.tunnel_compose_env_path, "r", encoding="utf-8"
     ) as f:
       self.assertNotIn("DCON_DIALER_IMAGE", f.read())
-    self.mock_stop_executor.Stop.assert_called_once()
+    # The lab server has its session back, so the core is left alone.
+    self.mock_stop_executor.Stop.assert_not_called()
+    mock_from_config_files.assert_not_called()
 
   def testUpgradeTunnel_workerRejectsAcceptorImageBeforeActing(self):
     self._CreateActiveRelease()
@@ -1472,9 +1693,11 @@ class NodeStateTest(absltest.TestCase):
     self.mock_compose_executor.StartAndAwaitHealthy.assert_called_once_with(
         pull="always", env={"DCON_ACCEPTOR_IMAGE": image_ref}
     )
-    # A running controller core is left alone.
+    # A running controller core is left alone. It has no reverse session, so
+    # nothing is waited for.
     self.mock_stop_executor.Stop.assert_not_called()
     mock_from_config_files.assert_not_called()
+    self.mock_image_executor.HasContainerLoggedSince.assert_not_called()
     self.assertEqual(
         self._JournalSteps(),
         [
@@ -1485,6 +1708,27 @@ class NodeStateTest(absltest.TestCase):
             "RecordAppliedTunnelEnv",
         ],
     )
+
+  @mock.patch.object(process_executor.MttExecutor, "FromConfigFiles")
+  def testUpgradeTunnel_controllerLeavesCoreRunningWithoutWaiting(
+      self, mock_from_config_files
+  ):
+    controller_mgr = self._ControllerStateManager()
+    self._CreateActiveRelease()
+    self._PopulateStaticConfig(image_name="mtt-controller", is_controller=True)
+    self.mock_image_executor.GetContainerStatus.return_value = (
+        docker_image.ContainerStatus.HEALTHY
+    )
+
+    success = controller_mgr.UpgradeTunnel()
+
+    self.assertTrue(success)
+    # A controller has no dialer and no reverse session.
+    self.mock_image_executor.GetContainerStartedAt.assert_not_called()
+    self.mock_image_executor.HasContainerLoggedSince.assert_not_called()
+    self.mock_stop_executor.Stop.assert_not_called()
+    mock_from_config_files.assert_not_called()
+    self.assertEqual(self._JournalSteps(), self._TUNNEL_STEPS)
 
   @mock.patch.object(process_executor.MttExecutor, "FromConfigFiles")
   def testUpgradeTunnel_controllerStartsStoppedCore(
