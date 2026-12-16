@@ -82,7 +82,7 @@ export class OfflineHostAssignmentsPage extends BaseOfflineHostList implements
   assignedMeHostListDataSource: LabHostInfo[] = [];
   assignedOthersHostListDataSource: LabHostInfo[] = [];
 
-  filterTextChanged = new Subject();
+  filterTextChanged = new Subject<void>();
 
   /**
    * An observable that gets all async initial data for Offline Host
